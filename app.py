@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -40,8 +39,10 @@ BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 
 DATA_DIR = "knowledge_data"
 INDEX_FILE = os.path.join(DATA_DIR, "knowledge_base.json")
+PDF_DIR = os.path.join(DATA_DIR, "pdfs")
 
 os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(PDF_DIR, exist_ok=True)
 
 
 # =====================================================
@@ -133,11 +134,6 @@ def call_glm(messages):
 # =====================================================
 
 def search_internet(question, max_results=5):
-    """
-    Tìm kiếm thông tin bên ngoài.
-    Trả về tiêu đề, nội dung tóm tắt và đường dẫn nguồn.
-    """
-
     if DDGS is None:
         return []
 
@@ -248,12 +244,18 @@ def load_knowledge_base():
 
 
 def save_knowledge_base(chunks):
-    with open(INDEX_FILE, "w", encoding="utf-8") as f:
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+    temp_file = INDEX_FILE + ".tmp"
+
+    with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(chunks, f, ensure_ascii=False)
+
+    os.replace(temp_file, INDEX_FILE)
 
 
 def split_text(text, chunk_size=1200, overlap=200):
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text or "").strip()
 
     if not text:
         return []
@@ -271,76 +273,111 @@ def split_text(text, chunk_size=1200, overlap=200):
         if end >= len(text):
             break
 
-        start = end - overlap
+        start = max(end - overlap, start + 1)
 
     return chunks
 
 
-def process_pdf(pdf_bytes, filename, progress=None):
-    document = fitz.open(
-        stream=pdf_bytes,
-        filetype="pdf",
-    )
+def calculate_file_hash(pdf_bytes):
+    return hashlib.sha256(pdf_bytes).hexdigest()
+
+
+def process_pdf(pdf_bytes, filename, file_hash, progress=None):
+    """
+    Xử lý một file PDF độc lập.
+    Nếu một trang lỗi, vẫn tiếp tục xử lý các trang khác.
+    Nếu một file lỗi, không ảnh hưởng đến các file PDF còn lại.
+    """
 
     all_chunks = []
-    total_pages = len(document)
+    document = None
 
-    ocr_engine = get_ocr_engine()
+    try:
+        document = fitz.open(
+            stream=pdf_bytes,
+            filetype="pdf",
+        )
 
-    for page_number in range(total_pages):
-        page = document.load_page(page_number)
+        total_pages = len(document)
 
-        # 优先提取 PDF 原有文字
-        text = page.get_text("text").strip()
+        if total_pages == 0:
+            raise RuntimeError("PDF không có trang nào.")
 
-        # 扫描版 PDF 尝试 OCR
-        if len(text) < 80 and ocr_engine is not None:
-            pix = page.get_pixmap(
-                matrix=fitz.Matrix(2, 2),
-                alpha=False,
-            )
+        ocr_engine = get_ocr_engine()
 
-            image = Image.open(
-                BytesIO(pix.tobytes("png"))
-            ).convert("RGB")
+        for page_number in range(total_pages):
+            page_text = ""
 
             try:
-                text = ocr_image(image)
+                page = document.load_page(page_number)
+
+                # Ưu tiên lấy văn bản có sẵn trong PDF
+                page_text = (page.get_text("text") or "").strip()
+
+                # Nếu PDF scan hoặc không có chữ, thử OCR
+                if len(page_text) < 80 and ocr_engine is not None:
+                    pix = page.get_pixmap(
+                        matrix=fitz.Matrix(2, 2),
+                        alpha=False,
+                    )
+
+                    image = Image.open(
+                        BytesIO(pix.tobytes("png"))
+                    ).convert("RGB")
+
+                    try:
+                        result, _ = ocr_engine(np.array(image))
+
+                        if result:
+                            ocr_lines = [
+                                str(item[1])
+                                for item in result
+                                if len(item) >= 2 and item[1]
+                            ]
+
+                            ocr_text = "\n".join(ocr_lines)
+
+                            if len(ocr_text) > len(page_text):
+                                page_text = ocr_text
+
+                    except Exception:
+                        pass
+
+                page_chunks = split_text(page_text)
+
+                for chunk in page_chunks:
+                    all_chunks.append({
+                        "book": filename,
+                        "page": page_number + 1,
+                        "text": chunk,
+                        "file_hash": file_hash,
+                    })
+
             except Exception:
-                text = ""
+                # Bỏ qua trang lỗi, tiếp tục trang tiếp theo
+                pass
 
-        page_chunks = split_text(text)
+            if progress is not None and total_pages > 0:
+                progress.progress(
+                    (page_number + 1) / total_pages,
+                    text=(
+                        f"正在处理第 {page_number + 1}/{total_pages} 页"
+                        f" / Đang xử lý trang {page_number + 1}/{total_pages}"
+                    ),
+                )
 
-        for chunk in page_chunks:
-            all_chunks.append({
-                "book": filename,
-                "page": page_number + 1,
-                "text": chunk,
-            })
-
-        if progress is not None and total_pages > 0:
-            progress.progress(
-                (page_number + 1) / total_pages,
-                text=(
-                    f"正在处理第 {page_number + 1}/{total_pages} 页"
-                    f" / Đang xử lý trang {page_number + 1}/{total_pages}"
-                ),
-            )
-
-    document.close()
+    finally:
+        if document is not None:
+            document.close()
 
     return all_chunks
 
 
 def search_knowledge(question, chunks, top_k=5):
-    """
-    Tìm các đoạn giáo trình liên quan đến câu hỏi.
-    """
-
     if not chunks:
         return []
 
-    documents = [item["text"] for item in chunks]
+    documents = [item.get("text", "") for item in chunks]
 
     try:
         vectorizer = TfidfVectorizer(
@@ -404,13 +441,6 @@ PDF页码：{item['page']}
 # =====================================================
 
 def collect_sources(question, chunks):
-    """
-    Quy trình:
-    1. Tìm trong sách trước.
-    2. Tìm Internet để bổ sung.
-    3. Gửi cả hai nhóm nguồn cho AI phân tích.
-    """
-
     book_results = search_knowledge(
         question,
         chunks,
@@ -673,10 +703,7 @@ def show_sources(book_results, internet_results):
                     f"**{index}. [{item['title']}]({item['url']})**"
                 )
                 st.write(item["body"])
-                st.divider()
-
-
-# =====================================================
+                st.divider()# =====================================================
 # 9. STYLING / 页面样式
 # =====================================================
 
@@ -812,7 +839,7 @@ with st.sidebar:
     st.code(MODEL_NAME)
 
     st.caption(
-        "系统版本：4.0 / Phiên bản hệ thống: 4.0"
+        "系统版本：4.1 / Phiên bản hệ thống: 4.1"
     )
 
     st.divider()
@@ -871,13 +898,6 @@ with st.sidebar:
         "已建立知识片段 / Số đoạn kiến thức",
         len(st.session_state.knowledge_chunks),
     )
-
-    st.markdown("""
-    <p class="small-muted">
-    配电网自动化技术智能体<br/>
-    Trợ lý AI kỹ thuật tự động hóa lưới điện phân phối
-    </p>
-    """, unsafe_allow_html=True)
 
 
 # =====================================================
@@ -1128,6 +1148,7 @@ with tab_library:
     Tài liệu Internet chỉ dùng để bổ sung phần sách chưa đề cập hoặc chưa đầy đủ.
     """)
 
+    # Cho phép chọn nhiều PDF trong cùng một lần tải lên
     uploaded_pdfs = st.file_uploader(
         "选择教材 PDF 文件（可多选） / "
         "Chọn file giáo trình PDF (có thể chọn nhiều file)",
@@ -1135,6 +1156,27 @@ with tab_library:
         accept_multiple_files=True,
         key="library_upload",
     )
+
+    if uploaded_pdfs:
+        st.info(
+            f"已选择 {len(uploaded_pdfs)} 个 PDF 文件。"
+            f" / Đã chọn {len(uploaded_pdfs)} file PDF."
+        )
+
+        total_size = sum(
+            pdf_file.size for pdf_file in uploaded_pdfs
+        )
+
+        st.caption(
+            f"Tổng dung lượng các file: {total_size / (1024 * 1024):.2f} MB"
+        )
+
+        with st.expander("查看已选择的文件 / Xem danh sách file đã chọn"):
+            for pdf_file in uploaded_pdfs:
+                st.write(
+                    f"📄 {pdf_file.name} — "
+                    f"{pdf_file.size / (1024 * 1024):.2f} MB"
+                )
 
     if st.button(
         "📥 导入教材并建立知识库 / "
@@ -1148,16 +1190,25 @@ with tab_library:
             )
 
         else:
-            new_chunks = st.session_state.knowledge_chunks.copy()
+            success_count = 0
+            skipped_count = 0
+            failed_count = 0
 
-            for pdf_file in uploaded_pdfs:
+            # Lấy dữ liệu mới nhất từ file lưu trữ
+            new_chunks = load_knowledge_base()
+
+            st.markdown("### 导入进度 / Tiến trình nhập tài liệu")
+
+            overall_progress = st.progress(0)
+
+            for file_index, pdf_file in enumerate(uploaded_pdfs):
                 filename = pdf_file.name
                 pdf_bytes = pdf_file.getvalue()
+                file_hash = calculate_file_hash(pdf_bytes)
 
-                file_hash = hashlib.sha256(
-                    pdf_bytes
-                ).hexdigest()
+                st.markdown(f"#### 📄 {filename}")
 
+                # Kiểm tra file đã tồn tại bằng SHA256
                 already_added = any(
                     item.get("file_hash") == file_hash
                     for item in new_chunks
@@ -1165,55 +1216,102 @@ with tab_library:
 
                 if already_added:
                     st.warning(
-                        f"{filename} 已经导入，跳过重复文件。\n"
-                        f"{filename} đã được nhập, bỏ qua file trùng lặp."
+                        f"该文件已经导入，跳过：{filename}\n"
+                        f"File này đã được nhập, bỏ qua."
+                    )
+                    skipped_count += 1
+
+                    overall_progress.progress(
+                        (file_index + 1) / len(uploaded_pdfs)
                     )
                     continue
 
-                st.write(
-                    f"正在导入 / Đang nhập: **{filename}**"
-                )
+                # Kiểm tra file có phải PDF hợp lệ không
+                if not pdf_bytes.startswith(b"%PDF"):
+                    st.error(
+                        f"{filename} 不是有效的 PDF 文件。"
+                        " / File không phải PDF hợp lệ."
+                    )
+                    failed_count += 1
 
-                progress = st.progress(0)
+                    overall_progress.progress(
+                        (file_index + 1) / len(uploaded_pdfs)
+                    )
+                    continue
+
+                file_progress = st.progress(0)
 
                 try:
+                    # Xử lý riêng từng file
                     extracted_chunks = process_pdf(
                         pdf_bytes,
                         filename,
-                        progress,
+                        file_hash,
+                        file_progress,
                     )
-
-                    for item in extracted_chunks:
-                        item["file_hash"] = file_hash
 
                     if not extracted_chunks:
-                        st.warning(
-                            f"{filename} 没有提取到有效文字。"
-                            "请检查 PDF 是否为扫描版，以及 OCR 是否正常。"
-                            f"\n{filename} không trích xuất được văn bản. "
-                            "Hãy kiểm tra PDF và OCR."
+                        st.error(
+                            f"{filename} 未提取到有效文字。"
+                            "\nKhông trích xuất được văn bản từ file này."
+                            "\nNếu đây là PDF scan, hãy kiểm tra OCR."
                         )
-                        continue
+                        failed_count += 1
 
-                    new_chunks.extend(extracted_chunks)
+                    else:
+                        # Lưu file PDF gốc
+                        stored_pdf_name = f"{file_hash}.pdf"
+                        stored_pdf_path = os.path.join(
+                            PDF_DIR,
+                            stored_pdf_name,
+                        )
 
-                    st.success(
-                        f"{filename} 导入完成，共建立 "
-                        f"{len(extracted_chunks)} 个知识片段。\n"
-                        f"Đã nhập {filename}, tạo được "
-                        f"{len(extracted_chunks)} đoạn kiến thức."
-                    )
+                        with open(stored_pdf_path, "wb") as pdf_out:
+                            pdf_out.write(pdf_bytes)
+
+                        # Thêm các đoạn kiến thức vào kho
+                        new_chunks.extend(extracted_chunks)
+
+                        # Lưu ngay sau mỗi file thành công
+                        save_knowledge_base(new_chunks)
+
+                        st.session_state.knowledge_chunks = new_chunks
+
+                        st.success(
+                            f"导入成功：{filename}\n"
+                            f"已建立 {len(extracted_chunks)} 个知识片段。"
+                            f"\nNhập thành công: {filename}. "
+                            f"Tạo được {len(extracted_chunks)} đoạn kiến thức."
+                        )
+
+                        success_count += 1
 
                 except Exception as exc:
+                    failed_count += 1
                     st.error(
-                        f"{filename} 导入失败 / Nhập thất bại：{exc}"
+                        f"导入失败：{filename}\n"
+                        f"Nhập file thất bại：{exc}"
                     )
 
-            st.session_state.knowledge_chunks = new_chunks
+                overall_progress.progress(
+                    (file_index + 1) / len(uploaded_pdfs)
+                )
+
+            # Lưu lại lần cuối
             save_knowledge_base(new_chunks)
+            st.session_state.knowledge_chunks = new_chunks
+
+            st.divider()
+            st.markdown("### 导入结果 / Kết quả nhập tài liệu")
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric("成功 / Thành công", success_count)
+            col2.metric("重复 / Trùng lặp", skipped_count)
+            col3.metric("失败 / Thất bại", failed_count)
 
             st.success(
-                "知识库更新完成！ / Đã cập nhật kho kiến thức!"
+                "导入任务已完成。 / Đã hoàn thành quá trình nhập tài liệu."
             )
 
             st.rerun()
@@ -1233,15 +1331,23 @@ with tab_library:
         )
 
     else:
-        book_names = sorted(set(
-            item["book"] for item in chunks
-        ))
+        # Gom nhóm theo mã hash, tránh nhầm file trùng tên
+        books = {}
 
-        for book in book_names:
-            book_chunks = [
-                item for item in chunks
-                if item["book"] == book
-            ]
+        for item in chunks:
+            file_hash = item.get("file_hash", item.get("book", "unknown"))
+
+            if file_hash not in books:
+                books[file_hash] = {
+                    "name": item.get("book", "未命名文件"),
+                    "chunks": [],
+                }
+
+            books[file_hash]["chunks"].append(item)
+
+        for file_hash, book_data in books.items():
+            book_name = book_data["name"]
+            book_chunks = book_data["chunks"]
 
             pages = sorted(set(
                 item["page"] for item in book_chunks
@@ -1250,7 +1356,7 @@ with tab_library:
             col1, col2, col3 = st.columns([5, 2, 2])
 
             with col1:
-                st.write(f"📘 **{book}**")
+                st.write(f"📘 **{book_name}**")
 
             with col2:
                 st.write(
@@ -1264,20 +1370,32 @@ with tab_library:
                     f"{len(pages)} trang"
                 )
 
+            button_key = "delete_" + str(file_hash)
+
             if st.button(
-                f"删除 / Xóa：{book}",
-                key="delete_" + hashlib.md5(
-                    book.encode("utf-8")
-                ).hexdigest(),
+                f"删除 / Xóa：{book_name}",
+                key=button_key,
             ):
-                st.session_state.knowledge_chunks = [
-                    item for item in chunks
-                    if item["book"] != book
+                # Xóa đúng file theo hash, không xóa nhầm file cùng tên
+                remaining_chunks = [
+                    item for item in st.session_state.knowledge_chunks
+                    if item.get("file_hash", item.get("book")) != file_hash
                 ]
 
-                save_knowledge_base(
-                    st.session_state.knowledge_chunks
+                # Xóa file PDF gốc nếu tồn tại
+                stored_pdf_path = os.path.join(
+                    PDF_DIR,
+                    f"{file_hash}.pdf",
                 )
+
+                try:
+                    if os.path.exists(stored_pdf_path):
+                        os.remove(stored_pdf_path)
+                except Exception:
+                    pass
+
+                st.session_state.knowledge_chunks = remaining_chunks
+                save_knowledge_base(remaining_chunks)
 
                 st.success(
                     "教材已从知识库删除。 / "

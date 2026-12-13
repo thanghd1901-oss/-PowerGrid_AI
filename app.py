@@ -188,7 +188,7 @@ def get_ocr_engine():
     try:
         from rapidocr_onnxruntime import RapidOCR
         return RapidOCR()
-    except Exception as exc:
+    except Exception:
         return None
 
 
@@ -198,9 +198,8 @@ def ocr_image(image):
     if engine is None:
         raise RuntimeError(
             "OCR 引擎未能加载。请检查 requirements.txt 中是否包含 "
-            "rapidocr_onnxruntime，并检查 Streamlit Cloud 日志。"
-            "\nOCR chưa tải được. Hãy kiểm tra requirements.txt "
-            "và Logs trên Streamlit Cloud."
+            "rapidocr_onnxruntime。"
+            "\nOCR chưa tải được. Hãy kiểm tra requirements.txt."
         )
 
     image_array = np.array(image.convert("RGB"))
@@ -276,11 +275,6 @@ def calculate_file_hash(pdf_bytes):
 
 
 def get_pdf_inventory(chunks):
-    """
-    Gom các đoạn kiến thức theo file.
-    Mỗi file được định danh bằng SHA256.
-    """
-
     books = {}
 
     for item in chunks:
@@ -302,16 +296,25 @@ def get_pdf_inventory(chunks):
     return books
 
 
+# =====================================================
+# 6. PDF PROCESSING - TEXT + OCR + MIXED PDF
+# =====================================================
+
 def process_pdf(pdf_bytes, filename, file_hash, progress=None):
     """
-    PDF 处理流程：
-    1. 优先提取 PDF 自带文字。
-    2. 如果页面文字过少，自动使用 OCR。
-    3. OCR 不可用时明确报错。
-    4. 单页失败不影响其他页面。
+    支持：
+    1. 普通文字 PDF
+    2. 扫描图片 PDF
+    3. 文字与图片混合 PDF
+
+    优先提取 PDF 自带文字。
+    只有文字不足时才尝试 OCR。
+    OCR 失败不会删除已经提取到的文字。
+    单页失败不会中断整个 PDF。
     """
 
     all_chunks = []
+    page_errors = []
     document = None
 
     try:
@@ -325,78 +328,66 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
         if total_pages == 0:
             raise RuntimeError("PDF 没有页面。")
 
-        # Kiểm tra OCR engine trước khi xử lý các trang scan
-        ocr_engine = get_ocr_engine()
-
-        ocr_needed = False
-        ocr_success = False
-        page_errors = []
-
         for page_number in range(total_pages):
             page_text = ""
-            page = None
 
             try:
                 page = document.load_page(page_number)
 
-                # Bước 1: Trích xuất chữ có sẵn trong PDF
+                # 1. 直接提取 PDF 内部文字
                 page_text = (
-                    page.get_text("text") or ""
+                    page.get_text("text", sort=True) or ""
                 ).strip()
 
-                # Bước 2: Nếu chữ quá ít, thử OCR
+                # 2. 如果文字很少，尝试 OCR
                 if len(page_text) < 80:
-                    ocr_needed = True
-
-                    if ocr_engine is None:
-                        raise RuntimeError(
-                            "页面可能是扫描版 PDF，但 OCR 引擎未加载。"
-                            " / Trang có thể là PDF scan nhưng OCR chưa tải được."
+                    try:
+                        pix = page.get_pixmap(
+                            matrix=fitz.Matrix(2, 2),
+                            alpha=False,
                         )
 
-                    pix = page.get_pixmap(
-                        matrix=fitz.Matrix(2, 2),
-                        alpha=False,
-                    )
+                        image = Image.open(
+                            BytesIO(pix.tobytes("png"))
+                        ).convert("RGB")
 
-                    image = Image.open(
-                        BytesIO(pix.tobytes("png"))
-                    ).convert("RGB")
+                        ocr_text = ocr_image(image).strip()
 
-                    image_array = np.array(image)
+                        # 只在 OCR 结果更好时替换原文
+                        if len(ocr_text) > len(page_text):
+                            page_text = ocr_text
 
-                    result, _ = ocr_engine(image_array)
+                    except Exception as ocr_error:
+                        # OCR 失败时保留已经提取的文字
+                        if not page_text:
+                            page_errors.append(
+                                f"第 {page_number + 1} 页 OCR 失败：{ocr_error}"
+                            )
 
-                    ocr_lines = []
-
-                    if result:
-                        for item in result:
-                            if len(item) >= 2 and item[1]:
-                                ocr_lines.append(str(item[1]))
-
-                    ocr_text = "\n".join(ocr_lines).strip()
-
-                    if ocr_text:
-                        ocr_success = True
-
-                    # Chọn kết quả có nhiều chữ hơn
-                    if len(ocr_text) > len(page_text):
-                        page_text = ocr_text
-
-                # Bước 3: Chia văn bản thành các đoạn
+                # 3. 划分知识片段
                 page_chunks = split_text(page_text)
 
-                for chunk in page_chunks:
+                if page_chunks:
+                    for chunk in page_chunks:
+                        all_chunks.append({
+                            "book": filename,
+                            "page": page_number + 1,
+                            "text": chunk,
+                            "file_hash": file_hash,
+                        })
+
+                elif page_text.strip():
+                    # 短文字也保留，避免直接丢弃
                     all_chunks.append({
                         "book": filename,
                         "page": page_number + 1,
-                        "text": chunk,
+                        "text": page_text.strip(),
                         "file_hash": file_hash,
                     })
 
-            except Exception as exc:
+            except Exception as page_error:
                 page_errors.append(
-                    f"第 {page_number + 1} 页：{str(exc)}"
+                    f"第 {page_number + 1} 页处理失败：{page_error}"
                 )
 
             if progress is not None:
@@ -408,32 +399,16 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
                     ),
                 )
 
-        # Không lấy được đoạn kiến thức nào
         if not all_chunks:
-            if ocr_needed and ocr_engine is None:
-                raise RuntimeError(
-                    "PDF 没有可提取的文字，而且 OCR 引擎不可用。"
-                    "\nPDF không có văn bản trích xuất được và OCR chưa hoạt động."
-                )
-
-            if page_errors:
-                raise RuntimeError(
-                    "未能提取有效文字。页面错误：\n"
-                    + "\n".join(page_errors[:10])
-                )
+            error_detail = "\n".join(page_errors[:10])
 
             raise RuntimeError(
-                "未识别到有效文字。文件可能是空白 PDF、"
-                "图片质量过低或文字无法识别。"
-                "\nKhông nhận dạng được chữ. Có thể PDF trắng, "
-                "ảnh quá mờ hoặc chữ không thể nhận dạng."
+                "未能从 PDF 中提取有效内容。\n"
+                "Không thể trích xuất nội dung từ PDF.\n"
+                + error_detail
             )
 
-        # Nếu có một số trang lỗi, vẫn trả về các trang thành công
         return all_chunks
-
-    except Exception:
-        raise
 
     finally:
         if document is not None:
@@ -441,7 +416,7 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
 
 
 # =====================================================
-# 6. KNOWLEDGE SEARCH
+# 7. KNOWLEDGE SEARCH
 # =====================================================
 
 def search_knowledge(question, chunks, top_k=5):
@@ -511,7 +486,7 @@ PDF页码：{item['page']}
 
 
 # =====================================================
-# 7. SOURCE COLLECTION
+# 8. SOURCE COLLECTION
 # =====================================================
 
 def collect_sources(question, chunks):
@@ -543,7 +518,7 @@ def collect_sources(question, chunks):
 
 
 # =====================================================
-# 8. SESSION STATE
+# 9. SESSION STATE
 # =====================================================
 
 if "knowledge_chunks" not in st.session_state:
@@ -551,7 +526,7 @@ if "knowledge_chunks" not in st.session_state:
 
 
 # =====================================================
-# 9. PROMPTS
+# 10. PROMPTS
 # =====================================================
 
 def prompt_for_question(
@@ -704,7 +679,7 @@ OCR 识别到的文字：
 
 
 # =====================================================
-# 10. DISPLAY ANSWERS
+# 11. DISPLAY ANSWERS
 # =====================================================
 
 def show_bilingual(answer):
@@ -782,7 +757,7 @@ def show_sources(book_results, internet_results):
 
 
 # =====================================================
-# 11. STYLING
+# 12. STYLING
 # =====================================================
 
 st.markdown("""
@@ -902,7 +877,7 @@ div[data-testid="stFileUploader"] section {
 
 
 # =====================================================
-# 12. SIDEBAR
+# 13. SIDEBAR
 # =====================================================
 
 with st.sidebar:
@@ -916,7 +891,7 @@ with st.sidebar:
     st.write("**当前模型 / Mô hình hiện tại**")
     st.code(MODEL_NAME)
 
-    st.caption("系统版本：4.2 / Phiên bản hệ thống: 4.2")
+    st.caption("系统版本：4.3 / Phiên bản hệ thống: 4.3")
 
     st.divider()
 
@@ -978,7 +953,7 @@ with st.sidebar:
 
 
 # =====================================================
-# 13. HEADER
+# 14. HEADER
 # =====================================================
 
 st.markdown("""
@@ -997,7 +972,7 @@ st.markdown("""
 
 
 # =====================================================
-# 14. MAIN TABS
+# 15. MAIN TABS
 # =====================================================
 
 tab_qa, tab_image, tab_library = st.tabs([
@@ -1008,7 +983,7 @@ tab_qa, tab_image, tab_library = st.tabs([
 
 
 # =====================================================
-# 15. TEXT Q&A
+# 16. TEXT Q&A
 # =====================================================
 
 with tab_qa:
@@ -1083,11 +1058,11 @@ with tab_qa:
 
                 except Exception as exc:
                     st.error("请求失败 / Yêu cầu thất bại")
-                    st.code(str(exc))
+                    st.exception(exc)
 
 
 # =====================================================
-# 16. IMAGE QUESTION SOLVING
+# 17. IMAGE QUESTION SOLVING
 # =====================================================
 
 with tab_image:
@@ -1185,11 +1160,11 @@ with tab_image:
             st.error(
                 "图片识别或解答失败 / Nhận dạng hoặc giải ảnh thất bại"
             )
-            st.code(str(exc))
+            st.exception(exc)
 
 
 # =====================================================
-# 17. KNOWLEDGE LIBRARY
+# 18. KNOWLEDGE LIBRARY
 # =====================================================
 
 with tab_library:
@@ -1197,7 +1172,7 @@ with tab_library:
 
     st.markdown("""
     上传教材 PDF，系统会自动提取文字。
-    扫描版 PDF 会自动尝试使用 OCR 识别。
+    扫描版 PDF 会自动尝试使用 OCR。
 
     Tải lên giáo trình PDF, hệ thống tự động trích xuất văn bản.
     Với PDF scan, hệ thống sẽ thử nhận dạng bằng OCR.
@@ -1350,6 +1325,7 @@ with tab_library:
                         f"导入失败：{filename}\n"
                         f"Nhập file thất bại：{str(exc)}"
                     )
+                    st.exception(exc)
 
                 overall_progress.progress(
                     (file_index + 1) / len(uploaded_pdfs)
@@ -1370,7 +1346,11 @@ with tab_library:
                 "导入任务已完成。 / Đã hoàn thành quá trình nhập tài liệu."
             )
 
-            st.rerun()
+            if failed_count > 0:
+                st.warning(
+                    "部分文件导入失败，请查看上方错误信息。"
+                    " / Một số file nhập thất bại, hãy xem lỗi phía trên."
+                )
 
     # -------------------------------------------------
     # FILE INVENTORY
@@ -1483,7 +1463,7 @@ with tab_library:
 
 
 # =====================================================
-# 18. FOOTER
+# 19. FOOTER
 # =====================================================
 
 st.divider()

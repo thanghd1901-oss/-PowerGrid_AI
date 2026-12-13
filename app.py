@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -15,7 +16,6 @@ from PIL import Image
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-# Internet search
 try:
     from ddgs import DDGS
 except ImportError:
@@ -24,7 +24,7 @@ except ImportError:
 load_dotenv()
 
 # =====================================================
-# 1. BASIC CONFIGURATION / 基础配置
+# 1. BASIC CONFIGURATION
 # =====================================================
 
 st.set_page_config(
@@ -46,7 +46,7 @@ os.makedirs(PDF_DIR, exist_ok=True)
 
 
 # =====================================================
-# 2. API CONFIGURATION / API 配置
+# 2. API CONFIGURATION
 # =====================================================
 
 def get_api_key():
@@ -80,9 +80,7 @@ def call_glm(messages):
     if client is None:
         raise RuntimeError(
             "未配置 BigModel API Key。\n"
-            "Chưa cấu hình BigModel API Key.\n"
-            "请在 Streamlit Secrets 中设置 BIGMODEL_API_KEY。\n"
-            "Vui lòng thiết lập BIGMODEL_API_KEY trong Streamlit Secrets."
+            "Chưa cấu hình BigModel API Key."
         )
 
     try:
@@ -96,9 +94,7 @@ def call_glm(messages):
         answer = response.choices[0].message.content
 
         if not answer:
-            raise RuntimeError(
-                "AI 未返回有效内容。 / AI không trả về nội dung hợp lệ."
-            )
+            raise RuntimeError("AI 未返回有效内容。")
 
         return answer
 
@@ -108,29 +104,29 @@ def call_glm(messages):
 
         if "401" in upper or "AUTHENTICATION" in upper:
             raise RuntimeError(
-                "API Key 无效，请检查 BigModel API Key。\n"
-                "API Key không hợp lệ, vui lòng kiểm tra lại."
+                "API Key 无效，请检查 BigModel API Key。"
+                " / API Key không hợp lệ."
             ) from exc
 
         if "429" in upper:
             raise RuntimeError(
-                "请求频率达到限制，请稍后重试。\n"
-                "Đã đạt giới hạn tần suất yêu cầu, vui lòng thử lại sau."
+                "请求频率达到限制，请稍后重试。"
+                " / Đã đạt giới hạn yêu cầu."
             ) from exc
 
         if "INSUFFICIENT" in upper or "1113" in upper:
             raise RuntimeError(
-                "API 账户额度不足，请检查 BigModel 账户。\n"
-                "Tài khoản API không đủ hạn mức, vui lòng kiểm tra tài khoản BigModel."
+                "API 账户额度不足，请检查 BigModel 账户。"
+                " / Tài khoản API không đủ hạn mức."
             ) from exc
 
         raise RuntimeError(
-            "BigModel API 请求失败 / Yêu cầu BigModel API thất bại：\n" + msg
+            "BigModel API 请求失败：\n" + msg
         ) from exc
 
 
 # =====================================================
-# 3. INTERNET SEARCH / 网络搜索
+# 3. INTERNET SEARCH
 # =====================================================
 
 def search_internet(question, max_results=5):
@@ -151,14 +147,12 @@ def search_internet(question, max_results=5):
                 body = item.get("body", "")
                 url = item.get("href", "")
 
-                if not title or not url:
-                    continue
-
-                results.append({
-                    "title": title,
-                    "body": body,
-                    "url": url,
-                })
+                if title and url:
+                    results.append({
+                        "title": title,
+                        "body": body,
+                        "url": url,
+                    })
 
     except Exception:
         return []
@@ -168,10 +162,7 @@ def search_internet(question, max_results=5):
 
 def build_internet_context(results):
     if not results:
-        return (
-            "未能获取可靠的外部网络搜索结果。"
-            " / Không lấy được kết quả tìm kiếm Internet đáng tin cậy."
-        )
+        return "未能获取可靠的外部网络搜索结果。"
 
     context = []
 
@@ -189,7 +180,7 @@ def build_internet_context(results):
 
 
 # =====================================================
-# 4. OCR ENGINE / OCR 识别引擎
+# 4. OCR ENGINE
 # =====================================================
 
 @st.cache_resource
@@ -197,7 +188,7 @@ def get_ocr_engine():
     try:
         from rapidocr_onnxruntime import RapidOCR
         return RapidOCR()
-    except Exception:
+    except Exception as exc:
         return None
 
 
@@ -206,8 +197,10 @@ def ocr_image(image):
 
     if engine is None:
         raise RuntimeError(
-            "OCR 引擎尚未安装，请检查 requirements.txt。\n"
-            "Chưa cài đặt công cụ OCR, vui lòng kiểm tra requirements.txt."
+            "OCR 引擎未能加载。请检查 requirements.txt 中是否包含 "
+            "rapidocr_onnxruntime，并检查 Streamlit Cloud 日志。"
+            "\nOCR chưa tải được. Hãy kiểm tra requirements.txt "
+            "và Logs trên Streamlit Cloud."
         )
 
     image_array = np.array(image.convert("RGB"))
@@ -226,7 +219,7 @@ def ocr_image(image):
 
 
 # =====================================================
-# 5. KNOWLEDGE BASE / 教材知识库
+# 5. KNOWLEDGE BASE
 # =====================================================
 
 def load_knowledge_base():
@@ -282,11 +275,40 @@ def calculate_file_hash(pdf_bytes):
     return hashlib.sha256(pdf_bytes).hexdigest()
 
 
+def get_pdf_inventory(chunks):
+    """
+    Gom các đoạn kiến thức theo file.
+    Mỗi file được định danh bằng SHA256.
+    """
+
+    books = {}
+
+    for item in chunks:
+        file_hash = item.get(
+            "file_hash",
+            item.get("book", "unknown"),
+        )
+
+        if file_hash not in books:
+            books[file_hash] = {
+                "name": item.get("book", "未命名文件"),
+                "chunks": [],
+                "pages": set(),
+            }
+
+        books[file_hash]["chunks"].append(item)
+        books[file_hash]["pages"].add(item.get("page", 0))
+
+    return books
+
+
 def process_pdf(pdf_bytes, filename, file_hash, progress=None):
     """
-    Xử lý một file PDF độc lập.
-    Nếu một trang lỗi, vẫn tiếp tục xử lý các trang khác.
-    Nếu một file lỗi, không ảnh hưởng đến các file PDF còn lại.
+    PDF 处理流程：
+    1. 优先提取 PDF 自带文字。
+    2. 如果页面文字过少，自动使用 OCR。
+    3. OCR 不可用时明确报错。
+    4. 单页失败不影响其他页面。
     """
 
     all_chunks = []
@@ -301,21 +323,37 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
         total_pages = len(document)
 
         if total_pages == 0:
-            raise RuntimeError("PDF không có trang nào.")
+            raise RuntimeError("PDF 没有页面。")
 
+        # Kiểm tra OCR engine trước khi xử lý các trang scan
         ocr_engine = get_ocr_engine()
+
+        ocr_needed = False
+        ocr_success = False
+        page_errors = []
 
         for page_number in range(total_pages):
             page_text = ""
+            page = None
 
             try:
                 page = document.load_page(page_number)
 
-                # Ưu tiên lấy văn bản có sẵn trong PDF
-                page_text = (page.get_text("text") or "").strip()
+                # Bước 1: Trích xuất chữ có sẵn trong PDF
+                page_text = (
+                    page.get_text("text") or ""
+                ).strip()
 
-                # Nếu PDF scan hoặc không có chữ, thử OCR
-                if len(page_text) < 80 and ocr_engine is not None:
+                # Bước 2: Nếu chữ quá ít, thử OCR
+                if len(page_text) < 80:
+                    ocr_needed = True
+
+                    if ocr_engine is None:
+                        raise RuntimeError(
+                            "页面可能是扫描版 PDF，但 OCR 引擎未加载。"
+                            " / Trang có thể là PDF scan nhưng OCR chưa tải được."
+                        )
+
                     pix = page.get_pixmap(
                         matrix=fitz.Matrix(2, 2),
                         alpha=False,
@@ -325,24 +363,27 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
                         BytesIO(pix.tobytes("png"))
                     ).convert("RGB")
 
-                    try:
-                        result, _ = ocr_engine(np.array(image))
+                    image_array = np.array(image)
 
-                        if result:
-                            ocr_lines = [
-                                str(item[1])
-                                for item in result
-                                if len(item) >= 2 and item[1]
-                            ]
+                    result, _ = ocr_engine(image_array)
 
-                            ocr_text = "\n".join(ocr_lines)
+                    ocr_lines = []
 
-                            if len(ocr_text) > len(page_text):
-                                page_text = ocr_text
+                    if result:
+                        for item in result:
+                            if len(item) >= 2 and item[1]:
+                                ocr_lines.append(str(item[1]))
 
-                    except Exception:
-                        pass
+                    ocr_text = "\n".join(ocr_lines).strip()
 
+                    if ocr_text:
+                        ocr_success = True
+
+                    # Chọn kết quả có nhiều chữ hơn
+                    if len(ocr_text) > len(page_text):
+                        page_text = ocr_text
+
+                # Bước 3: Chia văn bản thành các đoạn
                 page_chunks = split_text(page_text)
 
                 for chunk in page_chunks:
@@ -353,11 +394,12 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
                         "file_hash": file_hash,
                     })
 
-            except Exception:
-                # Bỏ qua trang lỗi, tiếp tục trang tiếp theo
-                pass
+            except Exception as exc:
+                page_errors.append(
+                    f"第 {page_number + 1} 页：{str(exc)}"
+                )
 
-            if progress is not None and total_pages > 0:
+            if progress is not None:
                 progress.progress(
                     (page_number + 1) / total_pages,
                     text=(
@@ -366,18 +408,50 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
                     ),
                 )
 
+        # Không lấy được đoạn kiến thức nào
+        if not all_chunks:
+            if ocr_needed and ocr_engine is None:
+                raise RuntimeError(
+                    "PDF 没有可提取的文字，而且 OCR 引擎不可用。"
+                    "\nPDF không có văn bản trích xuất được và OCR chưa hoạt động."
+                )
+
+            if page_errors:
+                raise RuntimeError(
+                    "未能提取有效文字。页面错误：\n"
+                    + "\n".join(page_errors[:10])
+                )
+
+            raise RuntimeError(
+                "未识别到有效文字。文件可能是空白 PDF、"
+                "图片质量过低或文字无法识别。"
+                "\nKhông nhận dạng được chữ. Có thể PDF trắng, "
+                "ảnh quá mờ hoặc chữ không thể nhận dạng."
+            )
+
+        # Nếu có một số trang lỗi, vẫn trả về các trang thành công
+        return all_chunks
+
+    except Exception:
+        raise
+
     finally:
         if document is not None:
             document.close()
 
-    return all_chunks
 
+# =====================================================
+# 6. KNOWLEDGE SEARCH
+# =====================================================
 
 def search_knowledge(question, chunks, top_k=5):
     if not chunks:
         return []
 
-    documents = [item.get("text", "") for item in chunks]
+    documents = [
+        item.get("text", "")
+        for item in chunks
+    ]
 
     try:
         vectorizer = TfidfVectorizer(
@@ -417,7 +491,7 @@ def build_knowledge_context(results):
     if not results:
         return (
             "知识库中没有检索到与问题直接相关的内容。"
-            " / Không tìm thấy nội dung liên quan trực tiếp trong kho tài liệu."
+            " / Không tìm thấy nội dung liên quan trong kho tài liệu."
         )
 
     context = []
@@ -437,7 +511,7 @@ PDF页码：{item['page']}
 
 
 # =====================================================
-# 6. SOURCE COLLECTION / 资料收集
+# 7. SOURCE COLLECTION
 # =====================================================
 
 def collect_sources(question, chunks):
@@ -468,13 +542,16 @@ def collect_sources(question, chunks):
     )
 
 
-# Khởi tạo kho tài liệu
+# =====================================================
+# 8. SESSION STATE
+# =====================================================
+
 if "knowledge_chunks" not in st.session_state:
     st.session_state.knowledge_chunks = load_knowledge_base()
 
 
 # =====================================================
-# 7. PROMPTS / AI 提示词
+# 9. PROMPTS
 # =====================================================
 
 def prompt_for_question(
@@ -527,7 +604,7 @@ def prompt_for_question(
 2. 专业术语使用规范的电气工程术语。
 3. 计算题必须写出公式、代入过程、单位和结果。
 4. 不要只罗列资料，要综合分析后回答。
-5. 对于教材与外部资料存在差异的地方，应指出差异，不要擅自混为一谈。
+5. 对于教材与外部资料存在差异的地方，应指出差异。
 6. 中文部分使用规范、自然的简体中文。
 7. 越南语部分必须完整翻译中文答案，不得遗漏。
 8. 不确定的信息要明确说明。
@@ -589,15 +666,15 @@ OCR 识别到的文字：
 ==============================
 
 1. 首先根据 OCR 文字还原题目。
-2. 如果 OCR 文字不完整或存在歧义，必须指出，不得擅自补造题目条件。
+2. 如果 OCR 文字不完整或存在歧义，必须指出。
 3. 优先使用教师提供的教材内容。
 4. 教材内容不完整时，才使用外部资料补充。
-5. 教材没有涉及相关知识时，可以使用外部资料回答，但必须明确说明。
+5. 教材没有涉及相关知识时，可以使用外部资料回答。
 6. 教材来源必须标注书名和 PDF 页码。
 7. 外部来源必须标注网页标题和网址。
 8. 不得编造教材内容、页码或外部网址。
 9. 计算题必须列出公式、代入过程、单位和最终结果。
-10. 如果题目涉及电路图，而 OCR 无法识别图形内容，必须明确说明。
+10. 如果 OCR 无法识别图形内容，必须明确说明。
 11. 中文部分使用规范简体中文。
 12. 越南语部分必须完整翻译中文答案。
 
@@ -627,7 +704,7 @@ OCR 识别到的文字：
 
 
 # =====================================================
-# 8. DISPLAY ANSWERS / 显示双语答案
+# 10. DISPLAY ANSWERS
 # =====================================================
 
 def show_bilingual(answer):
@@ -637,7 +714,6 @@ def show_bilingual(answer):
     if marker_cn not in answer or marker_vi not in answer:
         st.warning(
             "AI 返回格式不完整，以下显示原始回答。"
-            " / Định dạng câu trả lời chưa đầy đủ."
         )
         st.markdown(answer)
         return
@@ -695,7 +771,6 @@ def show_sources(book_results, internet_results):
         if not internet_results:
             st.info(
                 "没有获取到外部搜索结果。"
-                " / Không lấy được kết quả tìm kiếm bên ngoài."
             )
         else:
             for index, item in enumerate(internet_results, 1):
@@ -703,8 +778,11 @@ def show_sources(book_results, internet_results):
                     f"**{index}. [{item['title']}]({item['url']})**"
                 )
                 st.write(item["body"])
-                st.divider()# =====================================================
-# 9. STYLING / 页面样式
+                st.divider()
+
+
+# =====================================================
+# 11. STYLING
 # =====================================================
 
 st.markdown("""
@@ -824,7 +902,7 @@ div[data-testid="stFileUploader"] section {
 
 
 # =====================================================
-# 10. SIDEBAR / 侧边栏
+# 12. SIDEBAR
 # =====================================================
 
 with st.sidebar:
@@ -838,9 +916,7 @@ with st.sidebar:
     st.write("**当前模型 / Mô hình hiện tại**")
     st.code(MODEL_NAME)
 
-    st.caption(
-        "系统版本：4.1 / Phiên bản hệ thống: 4.1"
-    )
+    st.caption("系统版本：4.2 / Phiên bản hệ thống: 4.2")
 
     st.divider()
 
@@ -853,7 +929,7 @@ with st.sidebar:
 
     **📷 图片题目求解**
 
-    Giải bài bằng hình ảnh
+    Giải bài bằng ảnh
 
     **📚 教材知识库**
 
@@ -875,22 +951,14 @@ with st.sidebar:
     st.divider()
 
     if API_KEY:
-        st.success(
-            "API Key 已配置 / API Key đã được cấu hình"
-        )
+        st.success("API Key 已配置 / API Key đã được cấu hình")
     else:
-        st.warning(
-            "尚未配置 API Key / Chưa cấu hình API Key"
-        )
+        st.warning("尚未配置 API Key / Chưa cấu hình API Key")
 
     if DDGS is not None:
-        st.success(
-            "网络搜索模块已加载 / Đã tải mô-đun tìm kiếm Internet"
-        )
+        st.success("网络搜索模块已加载")
     else:
-        st.warning(
-            "网络搜索模块未安装 / Chưa cài mô-đun tìm kiếm Internet"
-        )
+        st.warning("网络搜索模块未安装")
 
     st.markdown("**知识库状态 / Trạng thái kho tài liệu**")
 
@@ -899,9 +967,18 @@ with st.sidebar:
         len(st.session_state.knowledge_chunks),
     )
 
+    inventory = get_pdf_inventory(
+        st.session_state.knowledge_chunks
+    )
+
+    st.metric(
+        "已入库文件 / Số file đã nhập",
+        len(inventory),
+    )
+
 
 # =====================================================
-# 11. HEADER / 页面标题
+# 13. HEADER
 # =====================================================
 
 st.markdown("""
@@ -920,7 +997,7 @@ st.markdown("""
 
 
 # =====================================================
-# 12. MAIN TABS / 主功能区
+# 14. MAIN TABS
 # =====================================================
 
 tab_qa, tab_image, tab_library = st.tabs([
@@ -931,7 +1008,7 @@ tab_qa, tab_image, tab_library = st.tabs([
 
 
 # =====================================================
-# 13. TEXT Q&A / 智能问答
+# 15. TEXT Q&A
 # =====================================================
 
 with tab_qa:
@@ -946,8 +1023,7 @@ with tab_qa:
     <br/>
     系统将优先检索教师提供的教材，再使用外部资料补充。
     <br/>
-    Hệ thống sẽ ưu tiên tra cứu giáo trình của thầy,
-    sau đó mới dùng nguồn bên ngoài để bổ sung.
+    Hệ thống sẽ ưu tiên tra cứu giáo trình, sau đó dùng nguồn bên ngoài.
     </p>
     """, unsafe_allow_html=True)
 
@@ -967,14 +1043,12 @@ with tab_qa:
         use_container_width=True,
     ):
         if not question.strip():
-            st.warning(
-                "请先输入问题。 / Vui lòng nhập câu hỏi trước."
-            )
+            st.warning("请先输入问题。 / Vui lòng nhập câu hỏi trước.")
 
         else:
             with st.spinner(
                 "正在优先检索教材，再搜索外部资料...\n"
-                "Đang ưu tiên tra cứu giáo trình, sau đó tìm nguồn bên ngoài..."
+                "Đang tra cứu giáo trình và nguồn bên ngoài..."
             ):
                 try:
                     (
@@ -998,9 +1072,7 @@ with tab_qa:
                         }
                     ])
 
-                    st.success(
-                        "回答完成 / Đã hoàn thành câu trả lời"
-                    )
+                    st.success("回答完成 / Đã hoàn thành câu trả lời")
 
                     show_bilingual(answer)
 
@@ -1010,20 +1082,16 @@ with tab_qa:
                     )
 
                 except Exception as exc:
-                    st.error(
-                        "请求失败 / Yêu cầu thất bại"
-                    )
+                    st.error("请求失败 / Yêu cầu thất bại")
                     st.code(str(exc))
 
 
 # =====================================================
-# 14. IMAGE QUESTION SOLVING / 图片题目求解
+# 16. IMAGE QUESTION SOLVING
 # =====================================================
 
 with tab_image:
-    st.subheader(
-        "📷 图片题目求解 / Giải bài bằng hình ảnh"
-    )
+    st.subheader("📷 图片题目求解 / Giải bài bằng hình ảnh")
 
     st.markdown("""
     <p class="section-note">
@@ -1032,11 +1100,9 @@ with tab_image:
     Tải lên ảnh đề bài liên quan đến kỹ thuật điện
     hoặc tự động hóa lưới điện.
     <br/>
-    系统将通过 OCR 识别文字，优先检索教材，
-    再使用外部资料补充。
+    系统将通过 OCR 识别文字，优先检索教材，再使用外部资料补充。
     <br/>
-    Hệ thống dùng OCR nhận dạng chữ, ưu tiên tra cứu giáo trình,
-    sau đó mới dùng nguồn bên ngoài để bổ sung.
+    Hệ thống dùng OCR nhận dạng chữ, ưu tiên tra cứu giáo trình.
     </p>
     """, unsafe_allow_html=True)
 
@@ -1047,31 +1113,30 @@ with tab_image:
     )
 
     if uploaded_image is not None:
-        image = Image.open(uploaded_image).convert("RGB")
+        try:
+            image = Image.open(uploaded_image).convert("RGB")
 
-        st.image(
-            image,
-            caption="已上传的题目图片 / Ảnh đề bài đã tải lên",
-            use_container_width=True,
-        )
+            st.image(
+                image,
+                caption="已上传的题目图片 / Ảnh đề bài đã tải lên",
+                use_container_width=True,
+            )
 
-        if st.button(
-            "🔍 识别并解答 / Nhận dạng và giải bài",
-            key="image_submit",
-            use_container_width=True,
-        ):
-            with st.spinner(
-                "正在识别图片文字并检索资料...\n"
-                "Đang nhận dạng chữ trong ảnh và tra cứu tài liệu..."
+            if st.button(
+                "🔍 识别并解答 / Nhận dạng và giải bài",
+                key="image_submit",
+                use_container_width=True,
             ):
-                try:
+                with st.spinner(
+                    "正在识别图片文字并检索资料...\n"
+                    "Đang nhận dạng chữ và tra cứu tài liệu..."
+                ):
                     image_text = ocr_image(image)
 
                     if not image_text.strip():
                         raise RuntimeError(
-                            "未能从图片中识别出文字，请上传更清晰的图片。\n"
-                            "Không nhận dạng được chữ trong ảnh. "
-                            "Vui lòng tải lên ảnh rõ nét hơn."
+                            "未能从图片中识别出文字，请上传更清晰的图片。"
+                            "\nKhông nhận dạng được chữ trong ảnh."
                         )
 
                     st.markdown(
@@ -1079,7 +1144,7 @@ with tab_image:
                     )
 
                     st.text_area(
-                        "识别出的题目内容 / Nội dung đề bài nhận dạng được",
+                        "识别出的题目内容 / Nội dung đề bài",
                         value=image_text,
                         height=150,
                     )
@@ -1116,27 +1181,25 @@ with tab_image:
                         internet_results,
                     )
 
-                except Exception as exc:
-                    st.error(
-                        "图片识别或解答失败 / Nhận dạng hoặc giải ảnh thất bại"
-                    )
-                    st.code(str(exc))
+        except Exception as exc:
+            st.error(
+                "图片识别或解答失败 / Nhận dạng hoặc giải ảnh thất bại"
+            )
+            st.code(str(exc))
 
 
 # =====================================================
-# 15. KNOWLEDGE LIBRARY / 资料库管理
+# 17. KNOWLEDGE LIBRARY
 # =====================================================
 
 with tab_library:
-    st.subheader(
-        "📚 资料库管理 / Quản lý kho tài liệu"
-    )
+    st.subheader("📚 资料库管理 / Quản lý kho tài liệu")
 
     st.markdown("""
     上传教材 PDF，系统会自动提取文字。
-    扫描版 PDF 会尝试使用 OCR 识别。
+    扫描版 PDF 会自动尝试使用 OCR 识别。
 
-    Tải lên giáo trình PDF, hệ thống sẽ tự động trích xuất văn bản.
+    Tải lên giáo trình PDF, hệ thống tự động trích xuất văn bản.
     Với PDF scan, hệ thống sẽ thử nhận dạng bằng OCR.
     """)
 
@@ -1145,10 +1208,9 @@ with tab_library:
     外部网络资料仅用于补充教材没有涉及或尚不完整的内容。
 
     Giáo trình là nguồn ưu tiên khi AI trả lời câu hỏi chuyên ngành.
-    Tài liệu Internet chỉ dùng để bổ sung phần sách chưa đề cập hoặc chưa đầy đủ.
+    Tài liệu Internet chỉ dùng để bổ sung nội dung còn thiếu.
     """)
 
-    # Cho phép chọn nhiều PDF trong cùng một lần tải lên
     uploaded_pdfs = st.file_uploader(
         "选择教材 PDF 文件（可多选） / "
         "Chọn file giáo trình PDF (có thể chọn nhiều file)",
@@ -1168,10 +1230,10 @@ with tab_library:
         )
 
         st.caption(
-            f"Tổng dung lượng các file: {total_size / (1024 * 1024):.2f} MB"
+            f"Tổng dung lượng: {total_size / (1024 * 1024):.2f} MB"
         )
 
-        with st.expander("查看已选择的文件 / Xem danh sách file đã chọn"):
+        with st.expander("查看已选择的文件 / Xem file đã chọn"):
             for pdf_file in uploaded_pdfs:
                 st.write(
                     f"📄 {pdf_file.name} — "
@@ -1194,7 +1256,6 @@ with tab_library:
             skipped_count = 0
             failed_count = 0
 
-            # Lấy dữ liệu mới nhất từ file lưu trữ
             new_chunks = load_knowledge_base()
 
             st.markdown("### 导入进度 / Tiến trình nhập tài liệu")
@@ -1208,7 +1269,6 @@ with tab_library:
 
                 st.markdown(f"#### 📄 {filename}")
 
-                # Kiểm tra file đã tồn tại bằng SHA256
                 already_added = any(
                     item.get("file_hash") == file_hash
                     for item in new_chunks
@@ -1219,6 +1279,7 @@ with tab_library:
                         f"该文件已经导入，跳过：{filename}\n"
                         f"File này đã được nhập, bỏ qua."
                     )
+
                     skipped_count += 1
 
                     overall_progress.progress(
@@ -1226,12 +1287,12 @@ with tab_library:
                     )
                     continue
 
-                # Kiểm tra file có phải PDF hợp lệ không
                 if not pdf_bytes.startswith(b"%PDF"):
                     st.error(
                         f"{filename} 不是有效的 PDF 文件。"
                         " / File không phải PDF hợp lệ."
                     )
+
                     failed_count += 1
 
                     overall_progress.progress(
@@ -1242,7 +1303,6 @@ with tab_library:
                 file_progress = st.progress(0)
 
                 try:
-                    # Xử lý riêng từng file
                     extracted_chunks = process_pdf(
                         pdf_bytes,
                         filename,
@@ -1251,54 +1311,50 @@ with tab_library:
                     )
 
                     if not extracted_chunks:
-                        st.error(
-                            f"{filename} 未提取到有效文字。"
-                            "\nKhông trích xuất được văn bản từ file này."
-                            "\nNếu đây là PDF scan, hãy kiểm tra OCR."
-                        )
-                        failed_count += 1
-
-                    else:
-                        # Lưu file PDF gốc
-                        stored_pdf_name = f"{file_hash}.pdf"
-                        stored_pdf_path = os.path.join(
-                            PDF_DIR,
-                            stored_pdf_name,
+                        raise RuntimeError(
+                            "未提取到有效文字。"
+                            " / Không trích xuất được văn bản."
                         )
 
-                        with open(stored_pdf_path, "wb") as pdf_out:
-                            pdf_out.write(pdf_bytes)
+                    # Lưu PDF gốc
+                    stored_pdf_path = os.path.join(
+                        PDF_DIR,
+                        f"{file_hash}.pdf",
+                    )
 
-                        # Thêm các đoạn kiến thức vào kho
-                        new_chunks.extend(extracted_chunks)
+                    with open(stored_pdf_path, "wb") as pdf_out:
+                        pdf_out.write(pdf_bytes)
 
-                        # Lưu ngay sau mỗi file thành công
-                        save_knowledge_base(new_chunks)
+                    # Thêm dữ liệu mới
+                    updated_chunks = new_chunks + extracted_chunks
 
-                        st.session_state.knowledge_chunks = new_chunks
+                    # Lưu trước, chỉ cập nhật trạng thái thành công
+                    save_knowledge_base(updated_chunks)
 
-                        st.success(
-                            f"导入成功：{filename}\n"
-                            f"已建立 {len(extracted_chunks)} 个知识片段。"
-                            f"\nNhập thành công: {filename}. "
-                            f"Tạo được {len(extracted_chunks)} đoạn kiến thức."
-                        )
+                    new_chunks = updated_chunks
+                    st.session_state.knowledge_chunks = new_chunks
 
-                        success_count += 1
+                    st.success(
+                        f"导入成功：{filename}\n"
+                        f"已建立 {len(extracted_chunks)} 个知识片段。"
+                        f"\nNhập thành công: {filename}. "
+                        f"Tạo được {len(extracted_chunks)} đoạn kiến thức."
+                    )
+
+                    success_count += 1
 
                 except Exception as exc:
                     failed_count += 1
+
                     st.error(
                         f"导入失败：{filename}\n"
-                        f"Nhập file thất bại：{exc}"
+                        f"Nhập file thất bại：{str(exc)}"
                     )
 
                 overall_progress.progress(
                     (file_index + 1) / len(uploaded_pdfs)
                 )
 
-            # Lưu lại lần cuối
-            save_knowledge_base(new_chunks)
             st.session_state.knowledge_chunks = new_chunks
 
             st.divider()
@@ -1316,106 +1372,118 @@ with tab_library:
 
             st.rerun()
 
+    # -------------------------------------------------
+    # FILE INVENTORY
+    # -------------------------------------------------
+
     st.divider()
 
     st.markdown(
-        "### 已导入的教材 / Giáo trình đã nhập"
+        "### 已入库文件 / Danh sách tài liệu đã nhập vào kho"
     )
 
     chunks = st.session_state.knowledge_chunks
+    books = get_pdf_inventory(chunks)
 
-    if not chunks:
+    if not books:
         st.warning(
-            "当前知识库为空，请先上传教材 PDF。\n"
-            "Kho kiến thức hiện đang trống. Vui lòng tải giáo trình PDF lên."
+            "当前知识库为空，请先上传教材 PDF。"
+            "\nKho kiến thức hiện đang trống. Hãy nhập PDF trước."
         )
 
     else:
-        # Gom nhóm theo mã hash, tránh nhầm file trùng tên
-        books = {}
-
-        for item in chunks:
-            file_hash = item.get("file_hash", item.get("book", "unknown"))
-
-            if file_hash not in books:
-                books[file_hash] = {
-                    "name": item.get("book", "未命名文件"),
-                    "chunks": [],
-                }
-
-            books[file_hash]["chunks"].append(item)
+        st.success(
+            f"当前共有 {len(books)} 个文件已成功入库。"
+            f" / Hiện có {len(books)} file đã được nhập thành công."
+        )
 
         for file_hash, book_data in books.items():
             book_name = book_data["name"]
             book_chunks = book_data["chunks"]
+            pages = sorted(book_data["pages"])
 
-            pages = sorted(set(
-                item["page"] for item in book_chunks
-            ))
+            with st.container(border=True):
+                col1, col2 = st.columns([5, 2])
 
-            col1, col2, col3 = st.columns([5, 2, 2])
+                with col1:
+                    st.markdown(f"**📘 {book_name}**")
+                    st.caption(
+                        f"SHA256: {file_hash[:16]}..."
+                    )
 
-            with col1:
-                st.write(f"📘 **{book_name}**")
+                with col2:
+                    st.success("已入库 / Đã nhập kho")
 
-            with col2:
-                st.write(
-                    f"{len(book_chunks)} 个片段\n"
-                    f"{len(book_chunks)} đoạn kiến thức"
+                col_a, col_b, col_c = st.columns(3)
+
+                col_a.metric(
+                    "知识片段 / Đoạn kiến thức",
+                    len(book_chunks),
                 )
 
-            with col3:
-                st.write(
-                    f"{len(pages)} 个页面\n"
-                    f"{len(pages)} trang"
+                col_b.metric(
+                    "页面数 / Số trang",
+                    len(pages),
                 )
 
-            button_key = "delete_" + str(file_hash)
-
-            if st.button(
-                f"删除 / Xóa：{book_name}",
-                key=button_key,
-            ):
-                # Xóa đúng file theo hash, không xóa nhầm file cùng tên
-                remaining_chunks = [
-                    item for item in st.session_state.knowledge_chunks
-                    if item.get("file_hash", item.get("book")) != file_hash
-                ]
-
-                # Xóa file PDF gốc nếu tồn tại
-                stored_pdf_path = os.path.join(
-                    PDF_DIR,
-                    f"{file_hash}.pdf",
+                col_c.metric(
+                    "状态 / Trạng thái",
+                    "正常 / OK",
                 )
 
-                try:
-                    if os.path.exists(stored_pdf_path):
-                        os.remove(stored_pdf_path)
-                except Exception:
-                    pass
-
-                st.session_state.knowledge_chunks = remaining_chunks
-                save_knowledge_base(remaining_chunks)
-
-                st.success(
-                    "教材已从知识库删除。 / "
-                    "Đã xóa giáo trình khỏi kho kiến thức."
+                st.caption(
+                    "已识别页面 / Các trang đã nhận dạng: "
+                    + ", ".join(map(str, pages[:50]))
+                    + (" ..." if len(pages) > 50 else "")
                 )
 
-                st.rerun()
+                if st.button(
+                    f"删除此教材 / Xóa tài liệu：{book_name}",
+                    key="delete_" + str(file_hash),
+                ):
+                    remaining_chunks = [
+                        item
+                        for item in st.session_state.knowledge_chunks
+                        if item.get(
+                            "file_hash",
+                            item.get("book"),
+                        ) != file_hash
+                    ]
 
-            st.divider()
+                    stored_pdf_path = os.path.join(
+                        PDF_DIR,
+                        f"{file_hash}.pdf",
+                    )
 
-        st.caption("""
-        提示：删除教材会同时删除该教材建立的所有知识片段。
+                    try:
+                        if os.path.exists(stored_pdf_path):
+                            os.remove(stored_pdf_path)
+                    except Exception as exc:
+                        st.warning(
+                            f"PDF 文件删除失败：{str(exc)}"
+                        )
 
-        Lưu ý: Xóa giáo trình cũng sẽ xóa toàn bộ các đoạn kiến thức
-        được tạo từ giáo trình đó.
-        """)
+                    save_knowledge_base(remaining_chunks)
+
+                    st.session_state.knowledge_chunks = remaining_chunks
+
+                    st.success(
+                        "教材已从知识库删除。"
+                        " / Đã xóa giáo trình khỏi kho kiến thức."
+                    )
+
+                    st.rerun()
+
+    st.caption("""
+    提示：删除教材会同时删除该教材建立的所有知识片段。
+
+    Lưu ý: Xóa giáo trình sẽ xóa toàn bộ các đoạn kiến thức
+    được tạo từ giáo trình đó.
+    """)
 
 
 # =====================================================
-# 16. FOOTER / 页面底部
+# 18. FOOTER
 # =====================================================
 
 st.divider()

@@ -6,3 +6,4 @@ pillow
 numpy
 rapidocr_onnxruntime
 scikit-learn
+ddgs

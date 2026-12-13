@@ -16,6 +16,12 @@ from PIL import Image
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+# Internet search
+try:
+    from ddgs import DDGS
+except ImportError:
+    DDGS = None
+
 load_dotenv()
 
 # =====================================================
@@ -82,7 +88,7 @@ def call_glm(messages):
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=messages,
-            temperature=0.5,
+            temperature=0.4,
             max_tokens=5000,
         )
 
@@ -123,7 +129,71 @@ def call_glm(messages):
 
 
 # =====================================================
-# 3. OCR ENGINE / OCR 识别引擎
+# 3. INTERNET SEARCH / 网络搜索
+# =====================================================
+
+def search_internet(question, max_results=5):
+    """
+    Tìm kiếm thông tin bên ngoài.
+    Trả về tiêu đề, nội dung tóm tắt và đường dẫn nguồn.
+    """
+
+    if DDGS is None:
+        return []
+
+    results = []
+
+    try:
+        with DDGS() as search_engine:
+            search_results = search_engine.text(
+                question,
+                max_results=max_results,
+            )
+
+            for item in search_results:
+                title = item.get("title", "")
+                body = item.get("body", "")
+                url = item.get("href", "")
+
+                if not title or not url:
+                    continue
+
+                results.append({
+                    "title": title,
+                    "body": body,
+                    "url": url,
+                })
+
+    except Exception:
+        return []
+
+    return results
+
+
+def build_internet_context(results):
+    if not results:
+        return (
+            "未能获取可靠的外部网络搜索结果。"
+            " / Không lấy được kết quả tìm kiếm Internet đáng tin cậy."
+        )
+
+    context = []
+
+    for index, item in enumerate(results, 1):
+        context.append(
+            f"""
+【外部资料 {index}】
+标题：{item['title']}
+摘要：{item['body']}
+网址：{item['url']}
+"""
+        )
+
+    return "\n\n".join(context)
+
+
+# =====================================================
+# 4. OCR ENGINE / OCR 识别引擎
 # =====================================================
 
 @st.cache_resource
@@ -160,7 +230,7 @@ def ocr_image(image):
 
 
 # =====================================================
-# 4. KNOWLEDGE BASE / 教材知识库
+# 5. KNOWLEDGE BASE / 教材知识库
 # =====================================================
 
 def load_knowledge_base():
@@ -221,11 +291,9 @@ def process_pdf(pdf_bytes, filename, progress=None):
         page = document.load_page(page_number)
 
         # 优先提取 PDF 原有文字
-        # Ưu tiên trích xuất văn bản có sẵn trong PDF
         text = page.get_text("text").strip()
 
-        # 如果是扫描版 PDF，则尝试 OCR
-        # Nếu là PDF scan thì thử nhận dạng OCR
+        # 扫描版 PDF 尝试 OCR
         if len(text) < 80 and ocr_engine is not None:
             pix = page.get_pixmap(
                 matrix=fitz.Matrix(2, 2),
@@ -265,6 +333,10 @@ def process_pdf(pdf_bytes, filename, progress=None):
 
 
 def search_knowledge(question, chunks, top_k=5):
+    """
+    Tìm các đoạn giáo trình liên quan đến câu hỏi.
+    """
+
     if not chunks:
         return []
 
@@ -316,7 +388,7 @@ def build_knowledge_context(results):
     for index, item in enumerate(results, 1):
         context.append(
             f"""
-【参考资料 {index}】
+【教材资料 {index}】
 书名：{item['book']}
 PDF页码：{item['page']}
 内容：
@@ -327,90 +399,205 @@ PDF页码：{item['page']}
     return "\n\n".join(context)
 
 
-# 每个 Streamlit 会话初始化知识库
-# Khởi tạo kho tài liệu cho mỗi phiên Streamlit
+# =====================================================
+# 6. SOURCE COLLECTION / 资料收集
+# =====================================================
+
+def collect_sources(question, chunks):
+    """
+    Quy trình:
+    1. Tìm trong sách trước.
+    2. Tìm Internet để bổ sung.
+    3. Gửi cả hai nhóm nguồn cho AI phân tích.
+    """
+
+    book_results = search_knowledge(
+        question,
+        chunks,
+        top_k=5,
+    )
+
+    internet_results = search_internet(
+        question,
+        max_results=5,
+    )
+
+    book_context = build_knowledge_context(
+        book_results
+    )
+
+    internet_context = build_internet_context(
+        internet_results
+    )
+
+    return (
+        book_results,
+        internet_results,
+        book_context,
+        internet_context,
+    )
+
+
+# Khởi tạo kho tài liệu
 if "knowledge_chunks" not in st.session_state:
     st.session_state.knowledge_chunks = load_knowledge_base()
 
 
 # =====================================================
-# 5. PROMPTS / AI 提示词
+# 7. PROMPTS / AI 提示词
 # =====================================================
 
-def prompt_for_question(question, knowledge_context):
+def prompt_for_question(
+    question,
+    knowledge_context,
+    internet_context,
+):
     return f"""
 你是一名专业的配电网自动化技术专家和大学电气工程教师。
 
-请回答用户的问题：
+用户的问题：
 {question}
 
-以下是从用户上传的教材中检索到的参考资料：
--------------------------
-{knowledge_context}
--------------------------
+==============================
+第一部分：教师提供的教材资料
+==============================
 
-回答要求：
-1. 优先依据参考资料回答问题。
-2. 不得编造教材中没有出现的内容。
-3. 如果参考资料没有涉及问题，请明确说明：
-   “当前教材中没有检索到足够的相关内容。”
-   可以在此基础上补充一般专业知识，但必须标明是补充知识。
-4. 如果使用了教材内容，在相关段落后标明书名和PDF页码。
-5. 中文部分使用规范、自然的简体中文。
-6. 越南语部分必须完整翻译中文答案，不得遗漏。
-7. 先解释概念，再说明原理和实际用途。
-8. 计算题写出公式、代入过程、单位和最终结果。
-9. 不确定的信息要明确说明，不要编造。
-10. 不要把 OCR 识别或推测的内容冒充教材原文。
+{knowledge_context}
+
+==============================
+第二部分：外部网络搜索资料
+==============================
+
+{internet_context}
+
+==============================
+回答规则：必须严格遵守
+==============================
+
+一、资料使用优先级
+
+1. 首先检查教师提供的教材资料。
+2. 如果教材已经包含相关知识，必须优先依据教材回答。
+3. 不得为了使用外部资料而忽略教材中的相关内容。
+4. 如果教材内容不完整，可以使用外部资料补充缺失部分。
+5. 如果教材完全没有涉及该问题，可以主要依据可靠的外部资料回答。
+6. 如果外部搜索也没有找到可靠资料，必须明确说明资料不足。
+
+二、来源区分
+
+1. 教材内容必须标明书名和 PDF 页码。
+2. 外部资料必须标明网页标题和网址。
+3. 不得把外部资料说成教材原文。
+4. 不得编造书名、页码、网址、作者或数据。
+5. 如果某个结论无法从资料中确认，必须说明。
+
+三、回答质量
+
+1. 先解释概念，再说明工作原理和实际用途。
+2. 专业术语使用规范的电气工程术语。
+3. 计算题必须写出公式、代入过程、单位和结果。
+4. 不要只罗列资料，要综合分析后回答。
+5. 对于教材与外部资料存在差异的地方，应指出差异，不要擅自混为一谈。
+6. 中文部分使用规范、自然的简体中文。
+7. 越南语部分必须完整翻译中文答案，不得遗漏。
+8. 不确定的信息要明确说明。
+
+四、输出格式
 
 严格按以下格式输出：
 
 【中文回答】
-完整中文答案
+
+一、基本概念
+...
+
+二、工作原理或详细分析
+...
+
+三、教材依据
+说明使用了哪些教材内容及其 PDF 页码。
+如果没有相关教材内容，明确说明。
+
+四、外部补充资料
+说明使用了哪些外部资料及网址。
+如果没有使用外部资料，明确说明。
 
 【越南语翻译】
-完整越南语翻译
+
+完整翻译以上中文内容，保留原有结构、技术术语、计算步骤和来源。
 """
 
 
-def prompt_for_image(image_text, knowledge_context):
+def prompt_for_image(
+    image_text,
+    knowledge_context,
+    internet_context,
+):
     return f"""
 你是一名专业的电气工程和配电网自动化技术教师。
 
-用户上传了一张题目图片。OCR识别到的文字如下：
+用户上传了一张题目图片。
 
-【图片识别文字】
+OCR 识别到的文字：
+
 {image_text}
 
-以下是从教材中检索到的参考资料：
--------------------------
+==============================
+第一部分：教师提供的教材资料
+==============================
+
 {knowledge_context}
--------------------------
 
-请完成：
-1. 根据识别出的文字还原题目。
-2. 说明考查的知识点。
-3. 优先依据教材内容解答。
-4. 给出详细解题步骤。
-5. 计算题列出公式、代入过程、单位和结果。
-6. 如果OCR内容不完整或无法识别，明确指出。
-7. 如果教材没有相关内容，明确说明，不要编造教材来源。
-8. 如果使用教材内容，在相关段落后标明书名和PDF页码。
-9. 先用简体中文完整作答，再提供完整越南语翻译。
-10. 不要假装看到了 OCR 未能识别的电路图或示意图。
+==============================
+第二部分：外部网络搜索资料
+==============================
 
-严格使用：
+{internet_context}
+
+==============================
+回答规则
+==============================
+
+1. 首先根据 OCR 文字还原题目。
+2. 如果 OCR 文字不完整或存在歧义，必须指出，不得擅自补造题目条件。
+3. 优先使用教师提供的教材内容。
+4. 教材内容不完整时，才使用外部资料补充。
+5. 教材没有涉及相关知识时，可以使用外部资料回答，但必须明确说明。
+6. 教材来源必须标注书名和 PDF 页码。
+7. 外部来源必须标注网页标题和网址。
+8. 不得编造教材内容、页码或外部网址。
+9. 计算题必须列出公式、代入过程、单位和最终结果。
+10. 如果题目涉及电路图，而 OCR 无法识别图形内容，必须明确说明。
+11. 中文部分使用规范简体中文。
+12. 越南语部分必须完整翻译中文答案。
+
+严格按以下格式：
 
 【中文回答】
-中文答案
+
+一、题目识别
+...
+
+二、考查知识点
+...
+
+三、解题过程
+...
+
+四、教材依据
+...
+
+五、外部补充资料
+...
 
 【越南语翻译】
-越南语完整翻译
+
+完整翻译以上中文内容。
 """
 
 
 # =====================================================
-# 6. DISPLAY ANSWERS / 显示双语答案
+# 8. DISPLAY ANSWERS / 显示双语答案
 # =====================================================
 
 def show_bilingual(answer):
@@ -419,8 +606,8 @@ def show_bilingual(answer):
 
     if marker_cn not in answer or marker_vi not in answer:
         st.warning(
-            "AI 返回格式不完整，以下显示原始回答。\n"
             "AI 返回格式不完整，以下显示原始回答。"
+            " / Định dạng câu trả lời chưa đầy đủ."
         )
         st.markdown(answer)
         return
@@ -451,29 +638,46 @@ def show_bilingual(answer):
         st.markdown(vietnamese)
 
 
-def show_sources(results):
-    if not results:
-        st.info(
-            "本次回答没有检索到可用的教材片段。\n\n"
-            "Lần trả lời này không tìm thấy nội dung giáo trình phù hợp."
-        )
-        return
+def show_sources(book_results, internet_results):
+    with st.expander(
+        "📚 教材参考资料 / Tài liệu giáo trình"
+    ):
+        if not book_results:
+            st.info(
+                "没有检索到相关教材内容。"
+                " / Không tìm thấy nội dung giáo trình liên quan."
+            )
+        else:
+            for index, item in enumerate(book_results, 1):
+                st.markdown(
+                    f"**{index}. {item['book']} — "
+                    f"PDF 第 {item['page']} 页**"
+                )
+                st.caption(
+                    f"相关度：{item['score']:.3f}"
+                )
+                st.write(item["text"])
+                st.divider()
 
     with st.expander(
-        "📚 查看本次回答使用的教材资料 / "
-        "Xem tài liệu giáo trình được sử dụng"
+        "🌐 外部网络参考资料 / Nguồn tham khảo Internet"
     ):
-        for index, item in enumerate(results, 1):
-            st.markdown(
-                f"**{index}. {item['book']} — "
-                f"PDF第 {item['page']} 页 / Trang {item['page']}**"
+        if not internet_results:
+            st.info(
+                "没有获取到外部搜索结果。"
+                " / Không lấy được kết quả tìm kiếm bên ngoài."
             )
-            st.write(item["text"])
-            st.divider()
+        else:
+            for index, item in enumerate(internet_results, 1):
+                st.markdown(
+                    f"**{index}. [{item['title']}]({item['url']})**"
+                )
+                st.write(item["body"])
+                st.divider()
 
 
 # =====================================================
-# 7. STYLING / 页面样式
+# 9. STYLING / 页面样式
 # =====================================================
 
 st.markdown("""
@@ -593,7 +797,7 @@ div[data-testid="stFileUploader"] section {
 
 
 # =====================================================
-# 8. SIDEBAR / 侧边栏
+# 10. SIDEBAR / 侧边栏
 # =====================================================
 
 with st.sidebar:
@@ -608,7 +812,7 @@ with st.sidebar:
     st.code(MODEL_NAME)
 
     st.caption(
-        "系统版本：3.1 / Phiên bản hệ thống: 3.1"
+        "系统版本：4.0 / Phiên bản hệ thống: 4.0"
     )
 
     st.divider()
@@ -627,6 +831,10 @@ with st.sidebar:
     **📚 教材知识库**
 
     Kho kiến thức giáo trình
+
+    **🌐 外部知识搜索**
+
+    Tìm kiếm kiến thức bên ngoài
 
     **🇨🇳 中文讲解**
 
@@ -648,6 +856,15 @@ with st.sidebar:
             "尚未配置 API Key / Chưa cấu hình API Key"
         )
 
+    if DDGS is not None:
+        st.success(
+            "网络搜索模块已加载 / Đã tải mô-đun tìm kiếm Internet"
+        )
+    else:
+        st.warning(
+            "网络搜索模块未安装 / Chưa cài mô-đun tìm kiếm Internet"
+        )
+
     st.markdown("**知识库状态 / Trạng thái kho tài liệu**")
 
     st.metric(
@@ -664,7 +881,7 @@ with st.sidebar:
 
 
 # =====================================================
-# 9. HEADER / 页面标题
+# 11. HEADER / 页面标题
 # =====================================================
 
 st.markdown("""
@@ -674,16 +891,16 @@ st.markdown("""
         Trợ lý AI kỹ thuật tự động hóa lưới điện phân phối
     </p>
     <p>
-        专业知识问答 · 图片题目识别 · 教材知识库检索
+        专业知识问答 · 图片题目识别 · 教材知识库检索 · 外部知识搜索
         <br/>
-        Hỏi đáp chuyên ngành · Nhận dạng đề bài bằng ảnh · Tra cứu giáo trình
+        Hỏi đáp chuyên ngành · Nhận dạng đề bài bằng ảnh · Tra cứu giáo trình · Tìm kiếm bên ngoài
     </p>
 </div>
 """, unsafe_allow_html=True)
 
 
 # =====================================================
-# 10. MAIN TABS / 主功能区
+# 12. MAIN TABS / 主功能区
 # =====================================================
 
 tab_qa, tab_image, tab_library = st.tabs([
@@ -694,7 +911,7 @@ tab_qa, tab_image, tab_library = st.tabs([
 
 
 # =====================================================
-# 11. TEXT Q&A / 智能问答
+# 13. TEXT Q&A / 智能问答
 # =====================================================
 
 with tab_qa:
@@ -707,9 +924,10 @@ with tab_qa:
     Nhập câu hỏi liên quan đến tự động hóa lưới điện phân phối,
     hệ thống điện hoặc kỹ thuật điện.
     <br/>
-    系统将优先检索已上传的教材资料。
+    系统将优先检索教师提供的教材，再使用外部资料补充。
     <br/>
-    Hệ thống sẽ ưu tiên tra cứu nội dung trong giáo trình đã tải lên.
+    Hệ thống sẽ ưu tiên tra cứu giáo trình của thầy,
+    sau đó mới dùng nguồn bên ngoài để bổ sung.
     </p>
     """, unsafe_allow_html=True)
 
@@ -735,18 +953,18 @@ with tab_qa:
 
         else:
             with st.spinner(
-                "正在检索教材并分析问题...\n"
-                "Đang tra cứu giáo trình và phân tích câu hỏi..."
+                "正在优先检索教材，再搜索外部资料...\n"
+                "Đang ưu tiên tra cứu giáo trình, sau đó tìm nguồn bên ngoài..."
             ):
                 try:
-                    results = search_knowledge(
+                    (
+                        book_results,
+                        internet_results,
+                        book_context,
+                        internet_context,
+                    ) = collect_sources(
                         question,
                         st.session_state.knowledge_chunks,
-                        top_k=5,
-                    )
-
-                    knowledge_context = build_knowledge_context(
-                        results
                     )
 
                     answer = call_glm([
@@ -754,7 +972,8 @@ with tab_qa:
                             "role": "user",
                             "content": prompt_for_question(
                                 question,
-                                knowledge_context,
+                                book_context,
+                                internet_context,
                             ),
                         }
                     ])
@@ -764,7 +983,11 @@ with tab_qa:
                     )
 
                     show_bilingual(answer)
-                    show_sources(results)
+
+                    show_sources(
+                        book_results,
+                        internet_results,
+                    )
 
                 except Exception as exc:
                     st.error(
@@ -774,7 +997,7 @@ with tab_qa:
 
 
 # =====================================================
-# 12. IMAGE QUESTION SOLVING / 图片题目求解
+# 14. IMAGE QUESTION SOLVING / 图片题目求解
 # =====================================================
 
 with tab_image:
@@ -789,10 +1012,11 @@ with tab_image:
     Tải lên ảnh đề bài liên quan đến kỹ thuật điện
     hoặc tự động hóa lưới điện.
     <br/>
-    系统将通过 OCR 识别文字，再结合教材内容进行解答。
+    系统将通过 OCR 识别文字，优先检索教材，
+    再使用外部资料补充。
     <br/>
-    Hệ thống sử dụng OCR để nhận dạng chữ,
-    sau đó kết hợp giáo trình để giải bài.
+    Hệ thống dùng OCR nhận dạng chữ, ưu tiên tra cứu giáo trình,
+    sau đó mới dùng nguồn bên ngoài để bổ sung.
     </p>
     """, unsafe_allow_html=True)
 
@@ -817,8 +1041,8 @@ with tab_image:
             use_container_width=True,
         ):
             with st.spinner(
-                "正在识别图片文字并检索教材...\n"
-                "Đang nhận dạng chữ trong ảnh và tra cứu giáo trình..."
+                "正在识别图片文字并检索资料...\n"
+                "Đang nhận dạng chữ trong ảnh và tra cứu tài liệu..."
             ):
                 try:
                     image_text = ocr_image(image)
@@ -840,14 +1064,14 @@ with tab_image:
                         height=150,
                     )
 
-                    results = search_knowledge(
+                    (
+                        book_results,
+                        internet_results,
+                        book_context,
+                        internet_context,
+                    ) = collect_sources(
                         image_text,
                         st.session_state.knowledge_chunks,
-                        top_k=5,
-                    )
-
-                    knowledge_context = build_knowledge_context(
-                        results
                     )
 
                     answer = call_glm([
@@ -855,7 +1079,8 @@ with tab_image:
                             "role": "user",
                             "content": prompt_for_image(
                                 image_text,
-                                knowledge_context,
+                                book_context,
+                                internet_context,
                             ),
                         }
                     ])
@@ -865,7 +1090,11 @@ with tab_image:
                     )
 
                     show_bilingual(answer)
-                    show_sources(results)
+
+                    show_sources(
+                        book_results,
+                        internet_results,
+                    )
 
                 except Exception as exc:
                     st.error(
@@ -875,7 +1104,7 @@ with tab_image:
 
 
 # =====================================================
-# 13. KNOWLEDGE LIBRARY / 资料库管理
+# 15. KNOWLEDGE LIBRARY / 资料库管理
 # =====================================================
 
 with tab_library:
@@ -892,10 +1121,11 @@ with tab_library:
     """)
 
     st.info("""
-    建议先上传两本教材。扫描版 PDF 处理可能需要较长时间。
+    教材是 AI 回答专业问题时的优先依据。
+    外部网络资料仅用于补充教材没有涉及或尚不完整的内容。
 
-    Nên tải lên hai cuốn giáo trình trước.
-    PDF scan có thể cần nhiều thời gian để xử lý.
+    Giáo trình là nguồn ưu tiên khi AI trả lời câu hỏi chuyên ngành.
+    Tài liệu Internet chỉ dùng để bổ sung phần sách chưa đề cập hoặc chưa đầy đủ.
     """)
 
     uploaded_pdfs = st.file_uploader(
@@ -955,6 +1185,15 @@ with tab_library:
 
                     for item in extracted_chunks:
                         item["file_hash"] = file_hash
+
+                    if not extracted_chunks:
+                        st.warning(
+                            f"{filename} 没有提取到有效文字。"
+                            "请检查 PDF 是否为扫描版，以及 OCR 是否正常。"
+                            f"\n{filename} không trích xuất được văn bản. "
+                            "Hãy kiểm tra PDF và OCR."
+                        )
+                        continue
 
                     new_chunks.extend(extracted_chunks)
 
@@ -1058,7 +1297,7 @@ with tab_library:
 
 
 # =====================================================
-# 14. FOOTER / 页面底部
+# 16. FOOTER / 页面底部
 # =====================================================
 
 st.divider()

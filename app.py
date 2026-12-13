@@ -180,41 +180,66 @@ def build_internet_context(results):
 
 
 # =====================================================
-# 4. OCR ENGINE
+# 4. OCR ENGINE - NEW RAPIDOCR API
 # =====================================================
 
 @st.cache_resource
 def get_ocr_engine():
+    """
+    使用新版 rapidocr。
+    如果 OCR 加载失败，保留具体错误信息，
+    方便在 Streamlit 页面中定位问题。
+    """
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        return RapidOCR()
-    except Exception:
-        return None
+        from rapidocr import RapidOCR
+
+        engine = RapidOCR()
+        return engine
+
+    except Exception as exc:
+        return exc
 
 
 def ocr_image(image):
     engine = get_ocr_engine()
 
-    if engine is None:
+    if isinstance(engine, Exception):
         raise RuntimeError(
-            "OCR 引擎未能加载。请检查 requirements.txt 中是否包含 "
-            "rapidocr_onnxruntime。"
-            "\nOCR chưa tải được. Hãy kiểm tra requirements.txt."
-        )
+            "OCR 引擎加载失败。\n"
+            "OCR engine failed to load.\n"
+            f"具体原因：{str(engine)}\n\n"
+            "请检查 requirements.txt 是否包含：\n"
+            "rapidocr\n"
+            "onnxruntime"
+        ) from engine
 
-    image_array = np.array(image.convert("RGB"))
-    result, _ = engine(image_array)
+    try:
+        image_array = np.array(image.convert("RGB"))
 
-    if not result:
-        return ""
+        # 新版 RapidOCR 返回 RapidOCROutput 对象
+        result = engine(image_array)
 
-    lines = []
+        if result is None:
+            return ""
 
-    for item in result:
-        if len(item) >= 2 and item[1]:
-            lines.append(str(item[1]))
+        recognized_texts = getattr(result, "txts", None)
 
-    return "\n".join(lines)
+        if not recognized_texts:
+            return ""
+
+        lines = []
+
+        for text in recognized_texts:
+            if text:
+                lines.append(str(text))
+
+        return "\n".join(lines)
+
+    except Exception as exc:
+        raise RuntimeError(
+            "OCR 图片识别过程失败：\n"
+            + str(exc)
+        ) from exc
 
 
 # =====================================================
@@ -359,10 +384,9 @@ def process_pdf(pdf_bytes, filename, file_hash, progress=None):
 
                     except Exception as ocr_error:
                         # OCR 失败时保留已经提取的文字
-                        if not page_text:
-                            page_errors.append(
-                                f"第 {page_number + 1} 页 OCR 失败：{ocr_error}"
-                            )
+                        page_errors.append(
+                            f"第 {page_number + 1} 页 OCR 失败：{ocr_error}"
+                        )
 
                 # 3. 划分知识片段
                 page_chunks = split_text(page_text)

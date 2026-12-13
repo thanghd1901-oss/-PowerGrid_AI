@@ -4,6 +4,7 @@ python-dotenv
 pymupdf
 pillow
 numpy
-rapidocr_onnxruntime
+rapidocr
+onnxruntime
 scikit-learn
 ddgs
